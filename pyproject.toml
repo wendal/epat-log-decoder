@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epat-log-decoder"
+version = "0.1.0"
+description = "CLI tool to decode EigenComm EPAT diagnostic logs"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+automation = ["pywin32>=306", "pyautogui>=0.9"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+epat-decode = "epat_decoder.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
