@@ -23,7 +23,7 @@ def parse_comdb(comdb_path: Path | str) -> tuple[dict[int, LogDef], dict[int, Lo
     Returns:
         Tuple of (exact_defs, base_defs):
         - exact_defs: keyed by full ID (including low 11 bits)
-        - base_defs: keyed by base ID (low 12 bits masked out).
+        - base_defs: keyed by base ID (low 11 bits masked out).
           First entry wins for duplicate base IDs.
     """
     path = Path(comdb_path)
@@ -69,7 +69,7 @@ def parse_comdb(comdb_path: Path | str) -> tuple[dict[int, LogDef], dict[int, Lo
 
         exact_defs[full_id] = log_def
 
-        base_id = full_id & ~0xFFF
+        base_id = full_id & ~0x7FF
         if base_id not in base_defs:
             base_defs[base_id] = log_def
 

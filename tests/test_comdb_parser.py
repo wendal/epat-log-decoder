@@ -16,14 +16,14 @@ def test_parse_comdb_returns_two_dicts():
 
 def test_parse_comdb_exact_count():
     exact, _ = parse_comdb(FIXTURE)
-    assert len(exact) == 5
+    assert len(exact) == 6
 
 
 def test_parse_comdb_base_dedup():
-    """Base dict deduplicates entries with same base_id."""
+    """Base dict deduplicates entries with same base_id (low 11 bits masked)."""
     _, base = parse_comdb(FIXTURE)
-    # IDs 0 and 2048 share base_id=0, so base should have 4 entries
-    assert len(base) == 4
+    # IDs 0 and 3 share base_id=0 (both & ~0x7FF == 0), so base has 5 entries
+    assert len(base) == 5
 
 
 def test_logdef_fields():

@@ -6,6 +6,7 @@ Test comdb for unit tests
 <end>
 EnumVals
 0,0,0,0,PHY_ONLINE,PHY_ICS_MODULE,PhyIcsMeasMainEntrance_0,P_INFO,swLogPrintf("ICS MEAS of euArfcn %d will be started ");
+0,3,0,0,PHY_ONLINE,PHY_ICS_MODULE,PhyIcsMeasMainEntrance_0_len3,P_INFO,swLogPrintf("ICS MEAS variant ");
 0,2048,0,0,PHY_ONLINE,PHY_ICS_MODULE,PhyIcsMeasMainEntrance_1,P_ERROR,swLogPrintf("Incorrect ICS stage ( %d ) for new euArfcn arranged for ICS MEAS ");
 0,25088,0,0,PHY_ONLINE,PHY_ICS_MODULE,PhyCellDetectedStore_0,P_INFO,swLogPrintf("New Cell ( %d , %d ) detected! cellNum = %d ");
 268435456,268435456,0,0,PS,ERRC,errcTestLog_0,P_INFO,swLogPrintf("ERRC test value = %d ");
