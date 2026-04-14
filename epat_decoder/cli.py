@@ -1,0 +1,202 @@
+"""CLI entry point for epat-decode tool."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .comdb_parser import parse_comdb
+from .ulf_decoder import UlfDecoder, CSV_COLUMNS
+
+
+def _log(msg: str, verbose: bool) -> None:
+    """Print to stderr when verbose is enabled."""
+    if verbose:
+        print(msg, file=sys.stderr)
+
+
+def cmd_decode(args: argparse.Namespace) -> int:
+    """Execute the 'decode' subcommand: ULF → CSV."""
+    ulf_path = Path(args.input)
+    comdb_path = Path(args.comdb)
+
+    if not ulf_path.exists():
+        print(f"Error: ULF file not found: {ulf_path}", file=sys.stderr)
+        return 1
+    if not comdb_path.exists():
+        print(f"Error: comdb file not found: {comdb_path}", file=sys.stderr)
+        return 1
+
+    _log(f"Loading comdb: {comdb_path}", args.verbose)
+    exact_defs, base_defs = parse_comdb(comdb_path)
+    _log(f"Loaded {len(exact_defs)} log definitions", args.verbose)
+
+    decoder = UlfDecoder(exact_defs, base_defs)
+    records = decoder.decode_file(ulf_path)
+    matched = sum(1 for r in records if r.get("matched"))
+    total = len(records)
+    _log(f"Decoded {total} records, matched {matched}/{total}", args.verbose)
+
+    if args.output:
+        decoder.to_csv(records, args.output)
+        _log(f"Wrote {total} records to {args.output}", args.verbose)
+    else:
+        import csv
+        import io
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)
+        sys.stdout.write(buf.getvalue())
+
+    return 0
+
+
+def cmd_convert(args: argparse.Namespace) -> int:
+    """Execute the 'convert' subcommand: rawlog.bin → EPAT → ULF → CSV."""
+    bin_path = Path(args.input)
+    comdb_path = Path(args.comdb)
+
+    if not bin_path.exists():
+        print(f"Error: input file not found: {bin_path}", file=sys.stderr)
+        return 1
+    if not comdb_path.exists():
+        print(f"Error: comdb file not found: {comdb_path}", file=sys.stderr)
+        return 1
+
+    try:
+        from .epat_automation import EpatController
+    except ImportError as e:
+        print(
+            f"Error: convert requires pywin32 and pyautogui. "
+            f"Install with: pip install epat-log-decoder[automation]\n{e}",
+            file=sys.stderr,
+        )
+        return 2
+
+    epat_dir = _find_epat_dir(args.epat_dir)
+    if not epat_dir:
+        print(
+            "Error: EPAT installation not found. "
+            "Use --epat-dir to specify the path.",
+            file=sys.stderr,
+        )
+        return 2
+
+    _log(f"Using EPAT at: {epat_dir}", args.verbose)
+
+    controller = EpatController(str(epat_dir), reuse=args.reuse_epat)
+    try:
+        _log("Starting/attaching to EPAT...", args.verbose)
+        controller.start_or_attach()
+
+        _log(f"Importing {bin_path}...", args.verbose)
+        ulf_path = controller.import_file(str(bin_path.resolve()))
+        _log(f"ULF generated: {ulf_path}", args.verbose)
+    except Exception as e:
+        print(f"Error: EPAT automation failed: {e}", file=sys.stderr)
+        return 2
+    finally:
+        if not args.reuse_epat:
+            controller.close()
+
+    _log(f"Loading comdb: {comdb_path}", args.verbose)
+    exact_defs, base_defs = parse_comdb(comdb_path)
+    decoder = UlfDecoder(exact_defs, base_defs)
+    records = decoder.decode_file(ulf_path)
+    matched = sum(1 for r in records if r.get("matched"))
+    _log(f"Decoded {len(records)} records, matched {matched}/{len(records)}", args.verbose)
+
+    if args.output:
+        decoder.to_csv(records, args.output)
+        _log(f"Wrote {len(records)} records to {args.output}", args.verbose)
+    else:
+        import csv
+        import io
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)
+        sys.stdout.write(buf.getvalue())
+
+    return 0
+
+
+def _find_epat_dir(explicit: str | None) -> Path | None:
+    """Resolve EPAT installation directory."""
+    if explicit:
+        p = Path(explicit)
+        if (p / "EPAT.exe").exists():
+            return p
+        return None
+
+    import glob
+
+    candidates = [
+        *glob.glob(r"D:\tools\EPAT_*"),
+        *glob.glob(r"C:\Program Files\EPAT*"),
+        *glob.glob(r"C:\Program Files (x86)\EPAT*"),
+    ]
+    for c in candidates:
+        p = Path(c)
+        if (p / "EPAT.exe").exists():
+            return p
+
+    if Path("EPAT.exe").exists():
+        return Path(".")
+
+    return None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser with all subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="epat-decode",
+        description="Decode EigenComm EPAT diagnostic logs",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # --- decode subcommand ---
+    p_decode = subparsers.add_parser("decode", help="Decode a ULF file to CSV")
+    p_decode.add_argument("input", help="Path to ULF file")
+    p_decode.add_argument("-c", "--comdb", required=True, help="Path to comdb.txt")
+    p_decode.add_argument("-o", "--output", help="Output CSV path (default: stdout)")
+    p_decode.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+
+    # --- convert subcommand ---
+    p_convert = subparsers.add_parser(
+        "convert", help="Convert rawlog.bin to CSV via EPAT"
+    )
+    p_convert.add_argument("input", help="Path to rawlog.bin")
+    p_convert.add_argument("-c", "--comdb", required=True, help="Path to comdb.txt")
+    p_convert.add_argument("-o", "--output", help="Output CSV path (default: stdout)")
+    p_convert.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+    p_convert.add_argument("--epat-dir", help="Path to EPAT installation directory")
+    p_convert.add_argument(
+        "--reuse-epat",
+        action="store_true",
+        help="Reuse already-running EPAT instance instead of starting a new one",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Main entry point."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "decode":
+        return cmd_decode(args)
+    elif args.command == "convert":
+        return cmd_convert(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
