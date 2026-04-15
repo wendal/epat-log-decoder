@@ -38,13 +38,17 @@ class EpatController:
     """Automate EPAT GUI to import rawlog.bin and export CSV/SigLog/PCAP."""
 
     STARTUP_TIMEOUT = 30
-    DIALOG_TIMEOUT = 15
+    DIALOG_TIMEOUT = 30
     IMPORT_TIMEOUT = 60
 
     # WM_COMMAND IDs discovered from EPAT.exe / SigLogger.dll menu resources
+    CMD_VIEW_UNILOG = 33029      # View → Unilog toggle (EPAT.exe menu 128)
     CMD_VIEW_SIGLOG = 33030      # View → Siglog toggle (EPAT.exe menu 128)
     CMD_SIGLOG_SAVE_TEXT = 32009  # SigLog → Save As Text (SigLogger.dll menu 128)
     CMD_SIGLOG_EXPORT_PCAP = 32008  # SigLog → Export As pcap file (SigLogger.dll)
+    # UniLog context menu commands (discovered from CMFCPopupMenu toolbar at runtime)
+    CMD_SAVE_ALL_CSV = 31018     # Save All As CSV
+    CMD_SAVE_ALL_TEXT = 31017    # Save All As Text
     WM_COMMAND = 0x0111
 
     def __init__(self, epat_dir: str):
@@ -131,10 +135,10 @@ class EpatController:
         return ulf_path
 
     def save_csv_via_menu(self, output_path: str) -> str:
-        """Export log data to CSV using EPAT's built-in right-click menu.
+        """Export log data to CSV using WM_COMMAND to trigger Save All As CSV.
 
-        Automates: right-click ListView → Save All As CSV → Select Columns
-        → File Save dialog.
+        Sends WM_COMMAND with CMD_SAVE_ALL_CSV (31018) directly to EPAT,
+        then handles the Select Columns and File Save dialogs.
 
         Args:
             output_path: Absolute path for the output CSV file.
@@ -156,7 +160,11 @@ class EpatController:
         # Dismiss any lingering dialogs from prior operations
         self._dismiss_stale_dialogs()
 
-        # Find and right-click the UniLogViewer SysListView32
+        # Activate UniLog tab so CSV command targets the correct view
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_VIEW_UNILOG, 0)
+        time.sleep(1)
+
+        # Verify UniLogViewer has data
         listview = self._find_listview()
         if not listview:
             raise EpatError("UniLogViewer SysListView32 not found")
@@ -166,18 +174,9 @@ class EpatController:
             raise EpatError("UniLogViewer has no items — data not loaded")
         logger.info("ListView has %d items", item_count)
 
-        # Right-click on the list view center
-        rect = win32gui.GetWindowRect(listview)
-        cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
-        pyautogui.click(cx, cy, button="right")
-        time.sleep(0.8)
-
-        # Navigate to "Save All As CSV" — 5th menu item
-        for _ in range(5):
-            pyautogui.press("down")
-            time.sleep(0.1)
-        pyautogui.press("enter")
-        logger.info("Selected 'Save All As CSV' from context menu")
+        # Trigger Save All As CSV via WM_COMMAND (no right-click needed)
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_SAVE_ALL_CSV, 0)
+        logger.info("Sent WM_COMMAND CMD_SAVE_ALL_CSV (%d)", self.CMD_SAVE_ALL_CSV)
         time.sleep(1)
 
         # EPAT may present dialogs in either order:
@@ -257,8 +256,7 @@ class EpatController:
     def save_siglog_text(self, output_path: str) -> str:
         """Export SigLog data as text via SigLog → Save As Text.
 
-        Sends WM_COMMAND 32009 to trigger the Save As dialog, then fills
-        in the output path and saves.
+        Sends WM_COMMAND 32009 to the SigLogger MDI child window.
 
         Args:
             output_path: Absolute path for the output .txt file.
@@ -273,10 +271,20 @@ class EpatController:
         self._force_foreground(self._hwnd)
         time.sleep(0.5)
 
-        # Activate SigLogger tab to ensure SigLog menu commands work
-        self._activate_siglog_tab()
+        # Activate SigLog view via WM_COMMAND (more reliable than clicking)
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_VIEW_SIGLOG, 0)
+        time.sleep(1)
 
-        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_SIGLOG_SAVE_TEXT, 0)
+        # Find the SigLogger MDI child to send plugin-specific commands
+        siglog_hwnd = self._find_child_by_text("SigLogger")
+        target = siglog_hwnd if siglog_hwnd else self._hwnd
+        logger.info(
+            "Sending Save As Text to %s (0x%X)",
+            "SigLogger child" if siglog_hwnd else "main window",
+            target,
+        )
+
+        win32gui.PostMessage(target, self.WM_COMMAND, self.CMD_SIGLOG_SAVE_TEXT, 0)
         logger.info("Sent WM_COMMAND %d (Save As Text)", self.CMD_SIGLOG_SAVE_TEXT)
 
         self._handle_file_save_dialog(output_path, title_patterns=["另存为", "Save"])
@@ -296,18 +304,25 @@ class EpatController:
             return output_path
         raise EpatError(f"SigLog text file not created at {output_path}")
 
-    def save_pcap(self, output_path: str) -> str:
+    def save_pcap(self, output_path: str) -> str | None:
         """Export SigLog data as PCAP via SigLog → Export As pcap file.
 
-        Sends WM_COMMAND 32008 to trigger the Save As dialog, then fills
-        in the output path and saves.
+        Sends WM_COMMAND 32008 to the SigLogger MDI child window.
+
+        SigLogger has a known quirk: it creates the output file, writes data,
+        then deletes the file if it's empty (0 bytes = no SN Trace data).
+        We pre-create the file with a deny-delete lock to prevent this, then
+        check the file size to determine if any data was actually exported.
 
         Args:
             output_path: Absolute path for the output .pcap file.
 
         Returns:
-            Absolute path to the saved PCAP file.
+            Absolute path to the saved PCAP file, or None if no SN Trace
+            data was available for PCAP export.
         """
+        import win32file
+
         output_path = str(Path(output_path).resolve())
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -315,27 +330,65 @@ class EpatController:
         self._force_foreground(self._hwnd)
         time.sleep(0.5)
 
-        self._activate_siglog_tab()
+        # Activate SigLog view via WM_COMMAND
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_VIEW_SIGLOG, 0)
+        time.sleep(1)
 
-        win32gui.PostMessage(
-            self._hwnd, self.WM_COMMAND, self.CMD_SIGLOG_EXPORT_PCAP, 0
+        # Pre-create the file with a deny-delete lock.
+        # SigLogger creates the PCAP, then deletes it if empty (a bug).
+        # Holding the file open with FILE_SHARE_READ | FILE_SHARE_WRITE
+        # (but NOT FILE_SHARE_DELETE) prevents SigLogger from deleting it.
+        file_handle = win32file.CreateFile(
+            output_path,
+            win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+            win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE,
+            None,
+            win32con.CREATE_ALWAYS,
+            0,
+            None,
         )
-        logger.info("Sent WM_COMMAND %d (Export As pcap)", self.CMD_SIGLOG_EXPORT_PCAP)
+        logger.info("Pre-created PCAP file with deny-delete lock: %s", output_path)
 
-        self._handle_file_save_dialog(output_path, title_patterns=["另存为", "Save"])
+        try:
+            # Send to SigLogger MDI child if found
+            siglog_hwnd = self._find_child_by_text("SigLogger")
+            target = siglog_hwnd if siglog_hwnd else self._hwnd
 
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
-                size = Path(output_path).stat().st_size
-                logger.info("PCAP saved: %s (%d bytes)", output_path, size)
-                return output_path
-            time.sleep(0.5)
+            win32gui.PostMessage(
+                target, self.WM_COMMAND, self.CMD_SIGLOG_EXPORT_PCAP, 0
+            )
+            logger.info(
+                "Sent WM_COMMAND %d (Export As pcap) to 0x%X",
+                self.CMD_SIGLOG_EXPORT_PCAP,
+                target,
+            )
 
-        if Path(output_path).exists():
-            logger.warning("PCAP file is empty (no siglog data?)")
+            self._handle_file_save_dialog(
+                output_path, title_patterns=["另存为", "Save"]
+            )
+
+            # Dismiss the "Export SN Trace to pcap file succeeded!" dialog
+            self._dismiss_message_dialog("EPAT", timeout=10)
+
+            # Check file size while we still hold the lock
+            file_size = win32file.GetFileSize(file_handle)
+            logger.info("PCAP file size after export: %d bytes", file_size)
+        finally:
+            win32file.CloseHandle(file_handle)
+
+        if file_size > 0:
+            logger.info("PCAP saved: %s (%d bytes)", output_path, file_size)
             return output_path
-        raise EpatError(f"PCAP file not created at {output_path}")
+
+        # File is empty — no SN Trace data to export
+        logger.warning(
+            "PCAP export produced 0 bytes (no SN Trace data). Removing empty file."
+        )
+        try:
+            Path(output_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
 
     def close(self) -> None:
         """Close EPAT process if we started it."""
@@ -364,6 +417,7 @@ class EpatController:
             if self._hwnd:
                 logger.info("EPAT window found (hwnd=0x%X)", self._hwnd)
                 time.sleep(2)  # Let UI settle
+                self._activate_views()
                 return
             if self._process.poll() is not None:
                 raise EpatError(
@@ -372,6 +426,20 @@ class EpatController:
             time.sleep(0.5)
 
         raise EpatError(f"EPAT window not found after {self.STARTUP_TIMEOUT}s")
+
+    def _activate_views(self) -> None:
+        """Activate UniLog and SigLog views before importing data.
+
+        Opening the views first ensures that ListViews are visible and
+        will auto-populate when data is imported. Without this, the MDI
+        child windows may remain hidden/minimized.
+        """
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_VIEW_UNILOG, 0)
+        logger.info("Activated UniLog view")
+        time.sleep(1)
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_VIEW_SIGLOG, 0)
+        logger.info("Activated SigLog view")
+        time.sleep(1)
 
     @staticmethod
     def _find_epat_window() -> int:
@@ -603,24 +671,32 @@ class EpatController:
         )
 
     def _find_listview(self) -> int:
-        """Find the SysListView32 control (UniLogViewer log list)."""
-        result = 0
+        """Find the UniLog SysListView32 control.
+
+        When multiple ListViews exist (UniLog + SigLog views both open),
+        returns the visible one with the most items (UniLog typically has
+        hundreds/thousands of entries).
+        """
+        best_hwnd = 0
+        best_count = -1
 
         def callback(hwnd, _):
-            nonlocal result
+            nonlocal best_hwnd, best_count
             if (
                 win32gui.GetClassName(hwnd) == "SysListView32"
                 and win32gui.IsWindowVisible(hwnd)
             ):
-                result = hwnd
-                return False
+                count = user32.SendMessageW(hwnd, 0x1004, 0, 0)  # LVM_GETITEMCOUNT
+                if count > best_count:
+                    best_count = count
+                    best_hwnd = hwnd
             return True
 
         try:
             win32gui.EnumChildWindows(self._hwnd, callback, None)
         except Exception:
             pass
-        return result
+        return best_hwnd
 
     def _find_child_by_text(self, text: str) -> int:
         """Find a visible child window whose title contains the given text."""
@@ -713,6 +789,9 @@ class EpatController:
     ) -> None:
         """Handle the File Save dialog: set filename and click Save.
 
+        Uses Win32 API to set the filename directly (no pyautogui keyboard),
+        making it reliable from background threads.
+
         Args:
             output_path: Full path for the saved file.
             title_patterns: Dialog title substrings to search for.
@@ -738,23 +817,30 @@ class EpatController:
             return
 
         logger.info("File Save dialog found (0x%X)", save_dlg)
-        self._force_foreground(save_dlg)
         time.sleep(0.5)
 
-        # Focus the filename field with Alt+N (文件名(N) shortcut)
-        pyautogui.hotkey("alt", "n")
-        time.sleep(0.3)
-
-        # Select all and paste the output path via clipboard
-        pyautogui.hotkey("ctrl", "a")
-        time.sleep(0.1)
-        subprocess.run(
-            ["clip"],
-            input=output_path.encode(),
-            check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        pyautogui.hotkey("ctrl", "v")
+        # Set filename via Win32 API — find the Edit control and set text
+        edit = self._find_filename_edit(save_dlg)
+        if edit:
+            user32.SendMessageW(
+                edit, 0x000C, 0, ctypes.c_wchar_p(output_path)  # WM_SETTEXT
+            )
+            logger.info("Set filename: %s", output_path)
+        else:
+            logger.warning("Filename Edit not found, trying pyautogui fallback")
+            self._force_foreground(save_dlg)
+            time.sleep(0.3)
+            pyautogui.hotkey("alt", "n")
+            time.sleep(0.3)
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.1)
+            subprocess.run(
+                ["clip"],
+                input=output_path.encode(),
+                check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            pyautogui.hotkey("ctrl", "v")
         time.sleep(0.5)
 
         # Click Save button (IDOK = 1)
@@ -774,6 +860,24 @@ class EpatController:
                     logger.info("Confirmed overwrite")
                 time.sleep(0.5)
                 break
+
+    def _dismiss_message_dialog(
+        self, title: str, timeout: int = 10
+    ) -> None:
+        """Dismiss a message box dialog (e.g. success/error confirmation).
+
+        Clicks OK (IDOK=1) or any button on dialogs with the given title.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            dlg = self._find_dialog(title)
+            if dlg:
+                ok_btn = self._get_child_by_id(dlg, 1)  # IDOK
+                if ok_btn:
+                    user32.SendMessageW(ok_btn, 0x00F5, 0, 0)  # BM_CLICK
+                    logger.info("Dismissed '%s' dialog", title)
+                return
+            time.sleep(0.5)
 
     def _find_filename_edit(self, dialog: int) -> int:
         """Find the filename edit control in a standard file dialog.

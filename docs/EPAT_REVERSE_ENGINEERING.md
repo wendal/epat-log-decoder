@@ -164,6 +164,78 @@ EPAT has a JSON socket API on port 10549 with commands like:
 
 **Limitation**: Socket API does not work with `-B` (background) flag.
 
+## Known Bugs in EPAT
+
+### PCAP Export Deletes Empty Files
+
+When exporting PCAP via SigLogger.dll (WM_COMMAND 32008), if the rawlog
+contains no SN Trace data, SigLogger:
+
+1. Opens the Save As dialog normally
+2. Creates the output file at the specified path
+3. Writes 0 bytes (no SN Trace data to export)
+4. **Deletes the file** within ~4ms of creating it
+5. Shows a success dialog: "Export SN Trace to pcap file succeeded!"
+
+The success message is misleading — the file no longer exists.
+
+**Workaround**: Pre-create the output file with a deny-delete file lock
+(`FILE_SHARE_READ | FILE_SHARE_WRITE`, no `FILE_SHARE_DELETE`). SigLogger
+can still open and write to the file but cannot delete it. After export
+completes, check file size — if 0 bytes, remove it manually.
+
+```python
+import win32file
+handle = win32file.CreateFile(
+    path,
+    win32file.GENERIC_WRITE,
+    win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE,
+    None,
+    win32file.CREATE_ALWAYS,
+    win32file.FILE_ATTRIBUTE_NORMAL,
+    None
+)
+# ... trigger export, dismiss success dialog ...
+size = win32file.GetFileSize(handle)
+win32file.CloseHandle(handle)
+if size == 0:
+    os.remove(path)  # No SN Trace data
+```
+
+### SN Trace vs SigLog Data
+
+PCAP export only contains **SN Trace** data, a subset of SigLog entries.
+A rawlog may have many SigLog entries (PS signaling messages like
+AUTHENTICATION_REQUEST, SIB1, etc.) but zero SN Trace records, resulting
+in an empty PCAP export.
+
+## UniLog CSV Export
+
+UniLog CSV can be exported via the right-click context menu on the
+UniLogViewer's SysListView32 (id=10000). The menu item "Save All As CSV"
+sends `WM_COMMAND 31018` to the main window.
+
+**Alternative discovery**: Command ID 31018 was found by monitoring
+WM_COMMAND messages. It can be sent directly without navigating the
+context menu:
+
+```python
+win32gui.PostMessage(epat_hwnd, WM_COMMAND, 31018, 0)
+```
+
+### File Dialog Handling (Vista+ IFileDialog)
+
+All save dialogs (CSV, SigLog text, PCAP) use the Vista+ IFileDialog
+("另存为" / Save As) with class `#32770` and child `DUIViewWndClassName` /
+`DirectUIHWND`.
+
+The filename is set by finding the Edit control inside the
+`ComboBoxEx32 → ComboBox → Edit` hierarchy (control id=1001) and sending
+`WM_SETTEXT`. The Save button is clicked with pyautogui for reliability.
+
+An overwrite confirmation dialog may appear — handle with `BM_CLICK` on
+the "Yes" button (id=6).
+
 ## Binary Format Notes
 
 ### rawlog.bin

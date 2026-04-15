@@ -242,6 +242,7 @@ class TaskManager:
             # Import bin file
             task.progress = "Importing log file..."
             controller.import_file(task.bin_filename)
+            time.sleep(3)  # Let UniLogViewer fully populate
 
             # Export CSV
             if "csv" in task.outputs:
@@ -261,8 +262,13 @@ class TaskManager:
             if "pcap" in task.outputs:
                 task.progress = "Exporting PCAP..."
                 pcap_path = str(output_dir / "capture.pcap")
-                controller.save_pcap(pcap_path)
-                logger.info("Task %s: PCAP exported", task.task_id)
+                result = controller.save_pcap(pcap_path)
+                if result:
+                    logger.info("Task %s: PCAP exported", task.task_id)
+                else:
+                    logger.warning(
+                        "Task %s: No SN Trace data for PCAP export", task.task_id
+                    )
 
         finally:
             task.progress = "Closing EPAT..."
