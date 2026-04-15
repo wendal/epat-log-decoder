@@ -237,7 +237,58 @@ def build_parser() -> argparse.ArgumentParser:
              "decode uses our ULF parser (default: native)",
     )
 
+    # --- serve subcommand ---
+    p_serve = subparsers.add_parser(
+        "serve", help="Start HTTP API server for remote log decoding"
+    )
+    p_serve.add_argument(
+        "--port", type=int, default=8590, help="Port to listen on (default: 8590)"
+    )
+    p_serve.add_argument("--host", default="0.0.0.0", help="Host to bind (default: 0.0.0.0)")
+    p_serve.add_argument("--epat-dir", help="Path to EPAT installation directory")
+    p_serve.add_argument(
+        "--cleanup-hours", type=float, default=1.0,
+        help="Hours to retain completed task results (default: 1)",
+    )
+
     return parser
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Execute the 'serve' subcommand: start the HTTP API server."""
+    epat_dir = _find_epat_dir(args.epat_dir)
+    if not epat_dir:
+        print(
+            "Error: EPAT installation not found. "
+            "Use --epat-dir to specify the path.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        import uvicorn
+        from .server import create_app
+    except ImportError as e:
+        print(
+            f"Error: serve requires fastapi and uvicorn. "
+            f"Install with: pip install epat-log-decoder[server]\n{e}",
+            file=sys.stderr,
+        )
+        return 2
+
+    import logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    )
+
+    print(f"Starting EPAT API server on {args.host}:{args.port}", file=sys.stderr)
+    print(f"EPAT directory: {epat_dir}", file=sys.stderr)
+    print(f"Swagger docs: http://localhost:{args.port}/docs", file=sys.stderr)
+
+    app = create_app(str(epat_dir), args.cleanup_hours)
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -249,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_decode(args)
     elif args.command == "convert":
         return cmd_convert(args)
+    elif args.command == "serve":
+        return cmd_serve(args)
     return 1
 
 
