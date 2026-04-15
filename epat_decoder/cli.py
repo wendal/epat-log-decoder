@@ -64,18 +64,16 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 decoder + comdb (no GUI interaction for export).
     """
     bin_path = Path(args.input)
+    comdb_path = Path(args.comdb)
 
     if not bin_path.exists():
         print(f"Error: input file not found: {bin_path}", file=sys.stderr)
         return 1
+    if not comdb_path.exists():
+        print(f"Error: comdb file not found: {comdb_path}", file=sys.stderr)
+        return 1
 
     method = getattr(args, "method", "native")
-
-    if method == "decode":
-        comdb_path = Path(args.comdb)
-        if not comdb_path.exists():
-            print(f"Error: comdb file not found: {comdb_path}", file=sys.stderr)
-            return 1
 
     try:
         from .epat_automation import EpatController
@@ -100,6 +98,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
     controller = EpatController(str(epat_dir), reuse=args.reuse_epat)
     try:
+        # Update comdb database before starting EPAT
+        _log(f"Setting comdb: {comdb_path}", args.verbose)
+        controller.set_comdb(str(comdb_path.resolve()))
+
         _log("Starting/attaching to EPAT...", args.verbose)
         controller.start_or_attach()
 
@@ -149,11 +151,13 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
 
 def _find_epat_dir(explicit: str | None) -> Path | None:
-    """Resolve EPAT installation directory."""
+    """Resolve EPAT installation directory (the Bin folder containing EPAT.exe)."""
     if explicit:
         p = Path(explicit)
         if (p / "EPAT.exe").exists():
             return p
+        if (p / "Bin" / "EPAT.exe").exists():
+            return p / "Bin"
         return None
 
     import glob
@@ -167,6 +171,8 @@ def _find_epat_dir(explicit: str | None) -> Path | None:
         p = Path(c)
         if (p / "EPAT.exe").exists():
             return p
+        if (p / "Bin" / "EPAT.exe").exists():
+            return p / "Bin"
 
     if Path("EPAT.exe").exists():
         return Path(".")
@@ -198,8 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_convert.add_argument("input", help="Path to rawlog.bin")
     p_convert.add_argument(
-        "-c", "--comdb",
-        help="Path to comdb.txt (required for --method=decode)",
+        "-c", "--comdb", required=True,
+        help="Path to comdb.txt matching the firmware that produced the logs",
     )
     p_convert.add_argument("-o", "--output", help="Output CSV path (default: input.csv)")
     p_convert.add_argument("-v", "--verbose", action="store_true", help="Verbose output")

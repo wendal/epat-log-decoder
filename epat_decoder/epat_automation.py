@@ -42,13 +42,55 @@ class EpatController:
     def __init__(self, epat_dir: str, reuse: bool = False):
         self._epat_dir = Path(epat_dir)
         self._exe = self._epat_dir / "EPAT.exe"
-        self._uni_data = self._epat_dir / "Bin" / "uni_data"
+        self._config_xml = self._epat_dir / "config" / "EPAT.xml"
+        self._uni_data = self._epat_dir / "uni_data"
         self._reuse = reuse
         self._process: subprocess.Popen | None = None
         self._hwnd: int = 0
 
         if not self._exe.exists():
             raise EpatError(f"EPAT.exe not found at {self._exe}")
+
+    def set_comdb(self, comdb_path: str) -> None:
+        """Update EPAT's database (comdb.txt) path in config.
+
+        Modifies Bin/config/EPAT.xml so EPAT loads the correct comdb.txt.
+        Must be called before start_or_attach() for new instances, or will
+        require a restart for running instances.
+
+        Args:
+            comdb_path: Absolute path to the comdb.txt for this firmware.
+        """
+        comdb_path = str(Path(comdb_path).resolve())
+        if not Path(comdb_path).exists():
+            raise EpatError(f"comdb.txt not found: {comdb_path}")
+
+        if not self._config_xml.exists():
+            raise EpatError(f"EPAT config not found: {self._config_xml}")
+
+        import xml.etree.ElementTree as ET
+
+        tree = ET.parse(self._config_xml)
+        root = tree.getroot()
+
+        # Update <CheckVersion><Last_Path_Dev0><Path>
+        check_ver = root.find("CheckVersion")
+        if check_ver is None:
+            check_ver = ET.SubElement(root, "CheckVersion")
+
+        last_path = check_ver.find("Last_Path_Dev0")
+        if last_path is None:
+            last_path = ET.SubElement(check_ver, "Last_Path_Dev0")
+
+        path_elem = last_path.find("Path")
+        if path_elem is None:
+            path_elem = ET.SubElement(last_path, "Path")
+
+        old_path = path_elem.text or "(none)"
+        path_elem.text = comdb_path
+
+        tree.write(str(self._config_xml), encoding="unicode", xml_declaration=False)
+        logger.info("Updated comdb path: %s -> %s", old_path, comdb_path)
 
     def start_or_attach(self) -> None:
         """Start a new EPAT process or attach to an existing one."""
@@ -164,16 +206,22 @@ class EpatController:
 
         raise EpatError(f"CSV file not created at {output_path}")
 
-    def convert_to_csv(self, bin_path: str, output_path: str) -> str:
+    def convert_to_csv(
+        self, bin_path: str, output_path: str, comdb_path: str | None = None
+    ) -> str:
         """Full pipeline: import rawlog.bin → export CSV via EPAT.
 
         Args:
             bin_path: Path to rawlog.bin file.
             output_path: Path for the output CSV file.
+            comdb_path: Path to comdb.txt for this firmware. If provided,
+                updates EPAT's database before import.
 
         Returns:
             Path to the saved CSV file.
         """
+        if comdb_path:
+            self.set_comdb(comdb_path)
         self.start_or_attach()
         self.import_file(bin_path)
         time.sleep(2)  # Let UniLogViewer fully populate
