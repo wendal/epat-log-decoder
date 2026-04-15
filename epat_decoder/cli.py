@@ -54,16 +54,28 @@ def cmd_decode(args: argparse.Namespace) -> int:
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
-    """Execute the 'convert' subcommand: rawlog.bin → EPAT → ULF → CSV."""
+    """Execute the 'convert' subcommand: rawlog.bin → CSV.
+
+    Two methods:
+      native  — EPAT imports bin, then we use "Save All As CSV" right-click
+                menu to export CSV directly (higher fidelity, includes all
+                EPAT-decoded fields).
+      decode  — EPAT imports bin to produce ULF, then we parse ULF with our
+                decoder + comdb (no GUI interaction for export).
+    """
     bin_path = Path(args.input)
-    comdb_path = Path(args.comdb)
 
     if not bin_path.exists():
         print(f"Error: input file not found: {bin_path}", file=sys.stderr)
         return 1
-    if not comdb_path.exists():
-        print(f"Error: comdb file not found: {comdb_path}", file=sys.stderr)
-        return 1
+
+    method = getattr(args, "method", "native")
+
+    if method == "decode":
+        comdb_path = Path(args.comdb)
+        if not comdb_path.exists():
+            print(f"Error: comdb file not found: {comdb_path}", file=sys.stderr)
+            return 1
 
     try:
         from .epat_automation import EpatController
@@ -94,6 +106,16 @@ def cmd_convert(args: argparse.Namespace) -> int:
         _log(f"Importing {bin_path}...", args.verbose)
         ulf_path = controller.import_file(str(bin_path.resolve()))
         _log(f"ULF generated: {ulf_path}", args.verbose)
+
+        if method == "native":
+            output = args.output
+            if not output:
+                output = str(bin_path.with_suffix(".csv"))
+            _log("Exporting CSV via EPAT native menu...", args.verbose)
+            csv_path = controller.save_csv_via_menu(output)
+            _log(f"CSV saved: {csv_path}", args.verbose)
+            return 0
+
     except Exception as e:
         print(f"Error: EPAT automation failed: {e}", file=sys.stderr)
         return 2
@@ -101,6 +123,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
         if not args.reuse_epat:
             controller.close()
 
+    # method == "decode": parse ULF with our decoder
+    comdb_path = Path(args.comdb)
     _log(f"Loading comdb: {comdb_path}", args.verbose)
     exact_defs, base_defs = parse_comdb(comdb_path)
     decoder = UlfDecoder(exact_defs, base_defs)
@@ -173,14 +197,24 @@ def build_parser() -> argparse.ArgumentParser:
         "convert", help="Convert rawlog.bin to CSV via EPAT"
     )
     p_convert.add_argument("input", help="Path to rawlog.bin")
-    p_convert.add_argument("-c", "--comdb", required=True, help="Path to comdb.txt")
-    p_convert.add_argument("-o", "--output", help="Output CSV path (default: stdout)")
+    p_convert.add_argument(
+        "-c", "--comdb",
+        help="Path to comdb.txt (required for --method=decode)",
+    )
+    p_convert.add_argument("-o", "--output", help="Output CSV path (default: input.csv)")
     p_convert.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     p_convert.add_argument("--epat-dir", help="Path to EPAT installation directory")
     p_convert.add_argument(
         "--reuse-epat",
         action="store_true",
         help="Reuse already-running EPAT instance instead of starting a new one",
+    )
+    p_convert.add_argument(
+        "--method",
+        choices=["native", "decode"],
+        default="native",
+        help="Export method: native uses EPAT right-click CSV export, "
+             "decode uses our ULF parser (default: native)",
     )
 
     return parser

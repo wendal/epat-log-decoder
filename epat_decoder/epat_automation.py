@@ -1,4 +1,7 @@
-"""EPAT GUI automation for converting rawlog.bin to ULF.
+"""EPAT GUI automation for converting rawlog.bin to CSV/ULF.
+
+Automates EPAT's built-in "Save All As CSV" right-click menu to export
+decoded log data directly, bypassing manual ULF parsing.
 
 Windows-only. Requires pywin32 and pyautogui.
 """
@@ -85,6 +88,97 @@ class EpatController:
         ulf_path = self._wait_for_ulf(pre_files)
         return ulf_path
 
+    def save_csv_via_menu(self, output_path: str) -> str:
+        """Export log data to CSV using EPAT's built-in right-click menu.
+
+        Automates: right-click ListView → Save All As CSV → Select Columns
+        → File Save dialog.
+
+        Args:
+            output_path: Absolute path for the output CSV file.
+
+        Returns:
+            Absolute path to the saved CSV file.
+
+        Raises:
+            EpatError: If any dialog is not found or save fails.
+        """
+        output_path = str(Path(output_path).resolve())
+
+        # Ensure parent directory exists
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+        self._force_foreground(self._hwnd)
+        time.sleep(0.5)
+
+        # Dismiss any lingering dialogs from prior operations
+        self._dismiss_stale_dialogs()
+
+        # Find and right-click the UniLogViewer SysListView32
+        listview = self._find_listview()
+        if not listview:
+            raise EpatError("UniLogViewer SysListView32 not found")
+
+        item_count = user32.SendMessageW(listview, 0x1004, 0, 0)  # LVM_GETITEMCOUNT
+        if item_count <= 0:
+            raise EpatError("UniLogViewer has no items — data not loaded")
+        logger.info("ListView has %d items", item_count)
+
+        # Right-click on the list view center
+        rect = win32gui.GetWindowRect(listview)
+        cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        pyautogui.click(cx, cy, button="right")
+        time.sleep(0.8)
+
+        # Navigate to "Save All As CSV" — 5th menu item
+        for _ in range(5):
+            pyautogui.press("down")
+            time.sleep(0.1)
+        pyautogui.press("enter")
+        logger.info("Selected 'Save All As CSV' from context menu")
+        time.sleep(1)
+
+        # EPAT may present dialogs in either order:
+        #   First run:  Select Columns → File Save
+        #   Cached:     File Save → Select Columns
+        # Handle whichever appears first, then the other.
+        first_dlg = self._wait_for_any_dialog(
+            ["Select Columns", "Save As CSV", "Save"]
+        )
+
+        if "Select Columns" in first_dlg:
+            self._handle_select_columns_dialog()
+            self._handle_file_save_dialog(output_path)
+        else:
+            self._handle_file_save_dialog(output_path)
+            self._handle_select_columns_dialog()
+
+        # Verify output file exists
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                size = Path(output_path).stat().st_size
+                logger.info("CSV saved: %s (%d bytes)", output_path, size)
+                return output_path
+            time.sleep(0.5)
+
+        raise EpatError(f"CSV file not created at {output_path}")
+
+    def convert_to_csv(self, bin_path: str, output_path: str) -> str:
+        """Full pipeline: import rawlog.bin → export CSV via EPAT.
+
+        Args:
+            bin_path: Path to rawlog.bin file.
+            output_path: Path for the output CSV file.
+
+        Returns:
+            Path to the saved CSV file.
+        """
+        self.start_or_attach()
+        self.import_file(bin_path)
+        time.sleep(2)  # Let UniLogViewer fully populate
+        return self.save_csv_via_menu(output_path)
+
     def close(self) -> None:
         """Close EPAT process if we started it."""
         if self._process and self._process.poll() is None:
@@ -164,11 +258,6 @@ class EpatController:
                 return True
             if title_part and title_part not in win32gui.GetWindowText(hwnd):
                 return True
-            # Verify it belongs to EPAT process
-            _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            if self._process and pid != self._process.pid:
-                if not self._reuse:
-                    return True
             result = hwnd
             return False
 
@@ -354,3 +443,158 @@ class EpatController:
             f"No new ULF file appeared in {self._uni_data} "
             f"after {self.IMPORT_TIMEOUT}s"
         )
+
+    def _find_listview(self) -> int:
+        """Find the SysListView32 control (UniLogViewer log list)."""
+        result = 0
+
+        def callback(hwnd, _):
+            nonlocal result
+            if (
+                win32gui.GetClassName(hwnd) == "SysListView32"
+                and win32gui.IsWindowVisible(hwnd)
+            ):
+                result = hwnd
+                return False
+            return True
+
+        try:
+            win32gui.EnumChildWindows(self._hwnd, callback, None)
+        except Exception:
+            pass
+        return result
+
+    def _dismiss_stale_dialogs(self) -> None:
+        """Dismiss any leftover Select Columns or Save dialogs."""
+        for title_part in ["Select Columns", "Save As CSV", "Save"]:
+            dlg = self._find_dialog(title_part)
+            if dlg:
+                cancel = self._get_child_by_id(dlg, 2)  # IDCANCEL
+                if cancel:
+                    self._click_control(cancel)
+                    logger.info("Dismissed stale dialog: %s", title_part)
+                    time.sleep(0.3)
+
+    def _wait_for_any_dialog(self, title_parts: list[str]) -> str:
+        """Wait for any of the listed dialogs and return which was found."""
+        deadline = time.time() + self.DIALOG_TIMEOUT
+        while time.time() < deadline:
+            for title_part in title_parts:
+                dlg = self._find_dialog(title_part)
+                if dlg:
+                    logger.info("Found dialog: %s (0x%X)", title_part, dlg)
+                    return title_part
+            time.sleep(0.5)
+        raise EpatError(
+            f"No dialog found matching {title_parts} "
+            f"within {self.DIALOG_TIMEOUT}s"
+        )
+
+    def _handle_select_columns_dialog(self) -> None:
+        """Handle the 'Select Columns' dialog: check all columns, click Save."""
+        deadline = time.time() + self.DIALOG_TIMEOUT
+
+        select_dlg = 0
+        while time.time() < deadline:
+            select_dlg = self._find_dialog("Select Columns")
+            if select_dlg:
+                break
+            time.sleep(0.5)
+
+        if not select_dlg:
+            logger.info("No Select Columns dialog — may have been skipped")
+            return
+
+        logger.info("Select Columns dialog found (0x%X)", select_dlg)
+        time.sleep(0.3)
+
+        # Click "Check All" button (id=311)
+        check_all = self._get_child_by_id(select_dlg, 311)
+        if check_all:
+            user32.SendMessageW(check_all, win32con.BM_CLICK, 0, 0)
+            logger.info("Clicked 'Check All'")
+            time.sleep(0.3)
+
+        # Leave Save Index at defaults — click Save (id=1)
+        save_btn = self._get_child_by_id(select_dlg, 1)
+        if save_btn:
+            self._click_control(save_btn)
+            logger.info("Clicked Save in Select Columns")
+        time.sleep(1)
+
+    def _handle_file_save_dialog(self, output_path: str) -> None:
+        """Handle the File Save dialog: set filename and click Save."""
+        deadline = time.time() + self.DIALOG_TIMEOUT
+
+        save_dlg = 0
+        while time.time() < deadline:
+            save_dlg = self._find_dialog("Save As CSV")
+            if not save_dlg:
+                save_dlg = self._find_dialog("Save")
+            if save_dlg:
+                break
+            time.sleep(0.5)
+
+        if not save_dlg:
+            logger.warning("No File Save dialog found — checking for auto-save")
+            return
+
+        logger.info("File Save dialog found (0x%X)", save_dlg)
+        self._force_foreground(save_dlg)
+        time.sleep(0.5)
+
+        # Focus the filename field with Alt+N (文件名(N) shortcut)
+        pyautogui.hotkey("alt", "n")
+        time.sleep(0.3)
+
+        # Select all and paste the output path via clipboard
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.1)
+        subprocess.run(
+            ["clip"],
+            input=output_path.encode(),
+            check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.5)
+
+        # Click Save button (IDOK = 1)
+        save_btn = self._get_child_by_id(save_dlg, 1)
+        if save_btn:
+            self._click_control(save_btn)
+            logger.info("Clicked Save in file dialog")
+        time.sleep(1)
+
+        # Handle possible "Confirm Save As" overwrite dialog
+        for title in ["Confirm", "确认"]:
+            confirm = self._find_dialog(title)
+            if confirm:
+                yes_btn = self._get_child_by_id(confirm, 6)  # IDYES = 6
+                if yes_btn:
+                    self._click_control(yes_btn)
+                    logger.info("Confirmed overwrite")
+                time.sleep(0.5)
+                break
+
+    def _find_filename_edit(self, dialog: int) -> int:
+        """Find the filename edit control in a standard file dialog.
+
+        The edit is inside: ComboBoxEx32 → ComboBox → Edit.
+        """
+        result = 0
+
+        def callback(hwnd, _):
+            nonlocal result
+            if win32gui.GetClassName(hwnd) == "Edit":
+                parent = win32gui.GetParent(hwnd)
+                if "ComboBox" in win32gui.GetClassName(parent):
+                    result = hwnd
+                    return False
+            return True
+
+        try:
+            win32gui.EnumChildWindows(dialog, callback, None)
+        except Exception:
+            pass
+        return result
