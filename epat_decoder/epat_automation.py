@@ -1,7 +1,9 @@
-"""EPAT GUI automation for converting rawlog.bin to CSV/ULF.
+"""EPAT GUI automation for converting rawlog.bin to CSV/ULF/SigLog/PCAP.
 
-Automates EPAT's built-in "Save All As CSV" right-click menu to export
-decoded log data directly, bypassing manual ULF parsing.
+Automates EPAT's built-in menus and WM_COMMAND messages to export:
+  - CSV via right-click menu on UniLogViewer
+  - SigLog text via SigLog menu "Save As Text" (WM_COMMAND 32009)
+  - PCAP via SigLog menu "Export As pcap file" (WM_COMMAND 32008)
 
 Windows-only. Requires pywin32 and pyautogui.
 """
@@ -33,18 +35,23 @@ class EpatError(Exception):
 
 
 class EpatController:
-    """Automate EPAT GUI to import rawlog.bin and produce ULF files."""
+    """Automate EPAT GUI to import rawlog.bin and export CSV/SigLog/PCAP."""
 
     STARTUP_TIMEOUT = 30
     DIALOG_TIMEOUT = 15
     IMPORT_TIMEOUT = 60
 
-    def __init__(self, epat_dir: str, reuse: bool = False):
+    # WM_COMMAND IDs discovered from EPAT.exe / SigLogger.dll menu resources
+    CMD_VIEW_SIGLOG = 33030      # View → Siglog toggle (EPAT.exe menu 128)
+    CMD_SIGLOG_SAVE_TEXT = 32009  # SigLog → Save As Text (SigLogger.dll menu 128)
+    CMD_SIGLOG_EXPORT_PCAP = 32008  # SigLog → Export As pcap file (SigLogger.dll)
+    WM_COMMAND = 0x0111
+
+    def __init__(self, epat_dir: str):
         self._epat_dir = Path(epat_dir)
         self._exe = self._epat_dir / "EPAT.exe"
         self._config_xml = self._epat_dir / "config" / "EPAT.xml"
         self._uni_data = self._epat_dir / "uni_data"
-        self._reuse = reuse
         self._process: subprocess.Popen | None = None
         self._hwnd: int = 0
 
@@ -93,14 +100,7 @@ class EpatController:
         logger.info("Updated comdb path: %s -> %s", old_path, comdb_path)
 
     def start_or_attach(self) -> None:
-        """Start a new EPAT process or attach to an existing one."""
-        if self._reuse:
-            self._hwnd = self._find_epat_window()
-            if self._hwnd:
-                logger.info("Attached to existing EPAT (hwnd=0x%X)", self._hwnd)
-                return
-            logger.warning("No running EPAT found, starting new instance")
-
+        """Start a fresh EPAT process."""
         self._start_epat()
 
     def import_file(self, bin_path: str) -> str:
@@ -226,6 +226,116 @@ class EpatController:
         self.import_file(bin_path)
         time.sleep(2)  # Let UniLogViewer fully populate
         return self.save_csv_via_menu(output_path)
+
+    def open_siglog_tab(self) -> None:
+        """Open the SigLog viewer tab via View → Siglog WM_COMMAND toggle.
+
+        Sends WM_COMMAND 33030 to the EPAT main window. Waits until the
+        SigLogger child window appears.
+        """
+        # Check if already open
+        if self._find_child_by_text("SigLogger"):
+            logger.info("SigLog tab already open")
+            return
+
+        self._force_foreground(self._hwnd)
+        time.sleep(0.3)
+
+        win32gui.SendMessage(self._hwnd, self.WM_COMMAND, self.CMD_VIEW_SIGLOG, 0)
+        logger.info("Sent WM_COMMAND %d (View → Siglog)", self.CMD_VIEW_SIGLOG)
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self._find_child_by_text("SigLogger"):
+                logger.info("SigLog tab opened successfully")
+                time.sleep(1)
+                return
+            time.sleep(0.5)
+
+        raise EpatError("SigLog tab did not open after WM_COMMAND")
+
+    def save_siglog_text(self, output_path: str) -> str:
+        """Export SigLog data as text via SigLog → Save As Text.
+
+        Sends WM_COMMAND 32009 to trigger the Save As dialog, then fills
+        in the output path and saves.
+
+        Args:
+            output_path: Absolute path for the output .txt file.
+
+        Returns:
+            Absolute path to the saved text file.
+        """
+        output_path = str(Path(output_path).resolve())
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+        self.open_siglog_tab()
+        self._force_foreground(self._hwnd)
+        time.sleep(0.5)
+
+        # Activate SigLogger tab to ensure SigLog menu commands work
+        self._activate_siglog_tab()
+
+        win32gui.PostMessage(self._hwnd, self.WM_COMMAND, self.CMD_SIGLOG_SAVE_TEXT, 0)
+        logger.info("Sent WM_COMMAND %d (Save As Text)", self.CMD_SIGLOG_SAVE_TEXT)
+
+        self._handle_file_save_dialog(output_path, title_patterns=["另存为", "Save"])
+
+        # Verify output file
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                size = Path(output_path).stat().st_size
+                logger.info("SigLog text saved: %s (%d bytes)", output_path, size)
+                return output_path
+            time.sleep(0.5)
+
+        # File may be empty if no siglog data exists — still return path
+        if Path(output_path).exists():
+            logger.warning("SigLog text file is empty (no siglog data?)")
+            return output_path
+        raise EpatError(f"SigLog text file not created at {output_path}")
+
+    def save_pcap(self, output_path: str) -> str:
+        """Export SigLog data as PCAP via SigLog → Export As pcap file.
+
+        Sends WM_COMMAND 32008 to trigger the Save As dialog, then fills
+        in the output path and saves.
+
+        Args:
+            output_path: Absolute path for the output .pcap file.
+
+        Returns:
+            Absolute path to the saved PCAP file.
+        """
+        output_path = str(Path(output_path).resolve())
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+        self.open_siglog_tab()
+        self._force_foreground(self._hwnd)
+        time.sleep(0.5)
+
+        self._activate_siglog_tab()
+
+        win32gui.PostMessage(
+            self._hwnd, self.WM_COMMAND, self.CMD_SIGLOG_EXPORT_PCAP, 0
+        )
+        logger.info("Sent WM_COMMAND %d (Export As pcap)", self.CMD_SIGLOG_EXPORT_PCAP)
+
+        self._handle_file_save_dialog(output_path, title_patterns=["另存为", "Save"])
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                size = Path(output_path).stat().st_size
+                logger.info("PCAP saved: %s (%d bytes)", output_path, size)
+                return output_path
+            time.sleep(0.5)
+
+        if Path(output_path).exists():
+            logger.warning("PCAP file is empty (no siglog data?)")
+            return output_path
+        raise EpatError(f"PCAP file not created at {output_path}")
 
     def close(self) -> None:
         """Close EPAT process if we started it."""
@@ -368,7 +478,7 @@ class EpatController:
                 return
             time.sleep(0.5)
 
-        # No dialog found — might already be dismissed (reuse mode)
+        # No dialog found — may already be dismissed
         logger.info("No Data Source dialog found, continuing")
 
     def _handle_import_dialog(self, file_path: str) -> None:
@@ -512,6 +622,34 @@ class EpatController:
             pass
         return result
 
+    def _find_child_by_text(self, text: str) -> int:
+        """Find a visible child window whose title contains the given text."""
+        result = 0
+
+        def callback(hwnd, _):
+            nonlocal result
+            if win32gui.IsWindowVisible(hwnd) and text in win32gui.GetWindowText(hwnd):
+                result = hwnd
+                return False
+            return True
+
+        try:
+            win32gui.EnumChildWindows(self._hwnd, callback, None)
+        except Exception:
+            pass
+        return result
+
+    def _activate_siglog_tab(self) -> None:
+        """Click the SigLogger tab to make it the active MDI child."""
+        siglog_frame = self._find_child_by_text("SigLogger")
+        if siglog_frame:
+            rect = win32gui.GetWindowRect(siglog_frame)
+            cx = (rect[0] + rect[2]) // 2
+            cy = rect[1] + 10  # Click near top of the frame
+            pyautogui.click(cx, cy)
+            time.sleep(0.5)
+            logger.info("Activated SigLogger tab")
+
     def _dismiss_stale_dialogs(self) -> None:
         """Dismiss any leftover Select Columns or Save dialogs."""
         for title_part in ["Select Columns", "Save As CSV", "Save"]:
@@ -570,15 +708,27 @@ class EpatController:
             logger.info("Clicked Save in Select Columns")
         time.sleep(1)
 
-    def _handle_file_save_dialog(self, output_path: str) -> None:
-        """Handle the File Save dialog: set filename and click Save."""
+    def _handle_file_save_dialog(
+        self, output_path: str, title_patterns: list[str] | None = None
+    ) -> None:
+        """Handle the File Save dialog: set filename and click Save.
+
+        Args:
+            output_path: Full path for the saved file.
+            title_patterns: Dialog title substrings to search for.
+                Defaults to CSV-related titles.
+        """
+        if title_patterns is None:
+            title_patterns = ["Save As CSV", "Save"]
+
         deadline = time.time() + self.DIALOG_TIMEOUT
 
         save_dlg = 0
         while time.time() < deadline:
-            save_dlg = self._find_dialog("Save As CSV")
-            if not save_dlg:
-                save_dlg = self._find_dialog("Save")
+            for tp in title_patterns:
+                save_dlg = self._find_dialog(tp)
+                if save_dlg:
+                    break
             if save_dlg:
                 break
             time.sleep(0.5)

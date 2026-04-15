@@ -54,14 +54,10 @@ def cmd_decode(args: argparse.Namespace) -> int:
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
-    """Execute the 'convert' subcommand: rawlog.bin → CSV.
+    """Execute the 'convert' subcommand: rawlog.bin → CSV/SigLog/PCAP.
 
-    Two methods:
-      native  — EPAT imports bin, then we use "Save All As CSV" right-click
-                menu to export CSV directly (higher fidelity, includes all
-                EPAT-decoded fields).
-      decode  — EPAT imports bin to produce ULF, then we parse ULF with our
-                decoder + comdb (no GUI interaction for export).
+    Uses EPAT GUI automation to import the bin file and export data.
+    Always starts a fresh EPAT instance and closes it when done.
     """
     bin_path = Path(args.input)
     comdb_path = Path(args.comdb)
@@ -96,13 +92,13 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
     _log(f"Using EPAT at: {epat_dir}", args.verbose)
 
-    controller = EpatController(str(epat_dir), reuse=args.reuse_epat)
+    controller = EpatController(str(epat_dir))
     try:
         # Update comdb database before starting EPAT
         _log(f"Setting comdb: {comdb_path}", args.verbose)
         controller.set_comdb(str(comdb_path.resolve()))
 
-        _log("Starting/attaching to EPAT...", args.verbose)
+        _log("Starting EPAT...", args.verbose)
         controller.start_or_attach()
 
         _log(f"Importing {bin_path}...", args.verbose)
@@ -116,14 +112,29 @@ def cmd_convert(args: argparse.Namespace) -> int:
             _log("Exporting CSV via EPAT native menu...", args.verbose)
             csv_path = controller.save_csv_via_menu(output)
             _log(f"CSV saved: {csv_path}", args.verbose)
+
+        # Export SigLog text if requested
+        if args.siglog:
+            siglog_path = args.siglog
+            _log(f"Exporting SigLog text to {siglog_path}...", args.verbose)
+            controller.save_siglog_text(siglog_path)
+            _log(f"SigLog saved: {siglog_path}", args.verbose)
+
+        # Export PCAP if requested
+        if args.pcap:
+            pcap_path = args.pcap
+            _log(f"Exporting PCAP to {pcap_path}...", args.verbose)
+            controller.save_pcap(pcap_path)
+            _log(f"PCAP saved: {pcap_path}", args.verbose)
+
+        if method == "native":
             return 0
 
     except Exception as e:
         print(f"Error: EPAT automation failed: {e}", file=sys.stderr)
         return 2
     finally:
-        if not args.reuse_epat:
-            controller.close()
+        controller.close()
 
     # method == "decode": parse ULF with our decoder
     comdb_path = Path(args.comdb)
@@ -208,13 +219,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to comdb.txt matching the firmware that produced the logs",
     )
     p_convert.add_argument("-o", "--output", help="Output CSV path (default: input.csv)")
+    p_convert.add_argument(
+        "--siglog", metavar="PATH",
+        help="Export SigLog text to this file path",
+    )
+    p_convert.add_argument(
+        "--pcap", metavar="PATH",
+        help="Export PCAP (protocol capture) to this file path",
+    )
     p_convert.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     p_convert.add_argument("--epat-dir", help="Path to EPAT installation directory")
-    p_convert.add_argument(
-        "--reuse-epat",
-        action="store_true",
-        help="Reuse already-running EPAT instance instead of starting a new one",
-    )
     p_convert.add_argument(
         "--method",
         choices=["native", "decode"],
